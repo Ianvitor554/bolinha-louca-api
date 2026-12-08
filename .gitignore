@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars*
+.env*
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.key
+*service-account*.json
+*service_account*.json
+*credentials*.json
+.npmrc
+npm-debug.log*
