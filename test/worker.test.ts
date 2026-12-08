@@ -62,6 +62,17 @@ function jsonRequest(method: string, value: unknown, headers = credentials()): R
   return { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(value) };
 }
 
+function captureProbeLogs(t: TestContext) {
+  const lines: string[] = [];
+  const capture = (...items: unknown[]) => { lines.push(items.map(String).join(' ')); };
+  t.mock.method(console, 'info', capture);
+  t.mock.method(console, 'warn', capture);
+  return {
+    lines,
+    events: () => lines.filter(line => line.includes('"event":"supabase_probes"')).map(line => JSON.parse(line)),
+  };
+}
+
 test('remote plaintext transport and unauthenticated reconciliation are rejected before external requests', async t => {
   const network = upstream(t, () => assert.fail('rejected requests must not call providers'));
   const insecure = await worker.fetch(new Request('http://api.example/v1/account/login',
@@ -77,23 +88,29 @@ test('remote plaintext transport and unauthenticated reconciliation are rejected
 
 test('Supabase diagnostics reject unauthorized and browser callers without contacting Supabase', async t => {
   const network = upstream(t, () => assert.fail('diagnostics must authorize before probing'));
+  const logs = captureProbeLogs(t);
   const ops = 'x'.repeat(43);
   const env = environment({ OPS_TOKEN: ops });
   const route = '/v1/internal/diagnostics/supabase';
   assert.equal((await send(route, {}, env)).status, 403);
+  assert.equal((await send(route, {}, environment())).status, 503);
   assert.equal((await send(route, { headers: credentials() }, env)).status, 403);
   assert.equal((await send(route, {
     headers: { Authorization: 'Bearer ' + ops, Origin: ORIGIN },
   }, env)).status, 403);
   assert.equal(network.mock.callCount(), 0);
+  assert.deepEqual(logs.events(), []);
 });
 
 test('protected diagnostics only make two read-only requests and discard upstream bodies', async t => {
+  const logs = captureProbeLogs(t);
   const calls = new Set<string>();
   upstream(t, (call, url) => {
     calls.add(url.pathname);
     assert.equal(url.search, '');
     assert.equal(call.method, 'GET');
+    assert.equal(call.redirect, 'manual');
+    assert.equal(call.signal.aborted, false);
     assert.equal(call.headers.get('authorization'), null);
     if (url.pathname === '/auth/v1/health') {
       assert.equal(call.headers.get('apikey'), PUBLIC_KEY);
@@ -113,9 +130,17 @@ test('protected diagnostics only make two read-only requests and discard upstrea
   assert.equal(result.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await result.json(), { status: 'ok', auth: 'ok', data_api: 'ok' });
   assert.deepEqual(calls, new Set(['/auth/v1/health', '/rest/v1/']));
+  assert.deepEqual(logs.events(), [{
+    event: 'supabase_probes',
+    requestId: result.headers.get('x-request-id'),
+    auth: { category: 'ok', http_status: 200 },
+    data_api: { category: 'ok', http_status: 200 },
+  }]);
+  assert.equal(logs.lines.join(' ').includes(PRIVATE_KEY), false);
 });
 
 test('Supabase diagnostics reduce failures to fixed statuses without disclosing details', async t => {
+  const logs = captureProbeLogs(t);
   const network = upstream(t, (_call, url) => {
     const status = url.pathname === '/auth/v1/health' ? 200 : 401;
     return new Response(PRIVATE_KEY, { status });
@@ -130,6 +155,112 @@ test('Supabase diagnostics reduce failures to fixed statuses without disclosing 
   assert.equal(unconfigured.status, 503);
   assert.deepEqual(await unconfigured.json(), { status: 'degraded', auth: 'ok', data_api: 'unavailable' });
   assert.equal(network.mock.callCount(), 3);
+  assert.deepEqual(logs.events(), [
+    {
+      event: 'supabase_probes',
+      requestId: rejected.headers.get('x-request-id'),
+      auth: { category: 'ok', http_status: 200 },
+      data_api: { category: 'authentication', http_status: 401 },
+    },
+    {
+      event: 'supabase_probes',
+      requestId: unconfigured.headers.get('x-request-id'),
+      auth: { category: 'ok', http_status: 200 },
+      data_api: { category: 'configuration', http_status: null, reason: 'missing_key' },
+    },
+  ]);
+  assert.equal(logs.lines.join(' ').includes(PRIVATE_KEY), false);
+});
+
+test('Supabase diagnostics report invalid URL and malformed keys without attempting requests', async t => {
+  const logs = captureProbeLogs(t);
+  const network = upstream(t, () => assert.fail('a configuration error must not contact Supabase'));
+  const ops = 'x'.repeat(43);
+  const headers = { Authorization: 'Bearer ' + ops };
+  const route = '/v1/internal/diagnostics/supabase';
+  const invalidOrigin = await send(route, { headers }, environment({ OPS_TOKEN: ops, SUPABASE_URL: PROJECT + '/auth/v1' }));
+  const missingOrigin = await send(route, { headers }, environment({ OPS_TOKEN: ops, SUPABASE_URL: undefined }));
+  const invalidKeys = await send(route, { headers }, environment({
+    OPS_TOKEN: ops, SUPABASE_PUBLISHABLE_KEY: PRIVATE_KEY, SUPABASE_SECRET_KEY: PUBLIC_KEY,
+  }));
+  const responses = [invalidOrigin, missingOrigin, invalidKeys];
+  for (const result of responses) {
+    assert.equal(result.status, 503);
+    assert.deepEqual(await result.json(), { status: 'degraded', auth: 'unavailable', data_api: 'unavailable' });
+  }
+  assert.equal(network.mock.callCount(), 0);
+  assert.deepEqual(logs.events(), ['invalid_url', 'missing_url', 'invalid_key'].map((reason, index) => ({
+    event: 'supabase_probes',
+    requestId: responses[index].headers.get('x-request-id'),
+    auth: { category: 'configuration', http_status: null, reason },
+    data_api: { category: 'configuration', http_status: null, reason },
+  })));
+  const log = logs.lines.join(' ');
+  for (const sensitive of [ops, PROJECT, PUBLIC_KEY, PRIVATE_KEY]) assert.equal(log.includes(sensitive), false);
+});
+
+test('Supabase diagnostic logs distinguish upstream HTTP outcomes without forwarding redirects', async t => {
+  const scenarios = [
+    { status: 403, category: 'authentication' },
+    { status: 302, category: 'redirect', headers: { Location: 'https://do-not-follow.example/' } },
+    { status: 404, category: 'configuration' },
+    { status: 406, category: 'configuration' },
+    { status: 429, category: 'rate_limited' },
+    { status: 525, category: 'tls' },
+    { status: 526, category: 'tls' },
+    { status: 530, category: 'dns', headers: { 'cf-error-type': '1016' } },
+    { status: 530, category: 'service_unavailable' },
+    { status: 503, category: 'service_unavailable' },
+    { status: 540, category: 'service_unavailable' },
+    { status: 400, category: 'http_error' },
+  ];
+  for (const scenario of scenarios) {
+    await t.test(String(scenario.status) + ' ' + scenario.category, async current => {
+      const logs = captureProbeLogs(current);
+      const network = upstream(current, (call, url) => {
+        assert.equal(call.redirect, 'manual');
+        if (url.pathname === '/auth/v1/health') return new Response(null, { status: 200 });
+        return new Response(TEST_EMAIL, { status: scenario.status, headers: scenario.headers as HeadersInit });
+      });
+      const ops = 'x'.repeat(43);
+      const result = await send('/v1/internal/diagnostics/supabase', {
+        headers: { Authorization: 'Bearer ' + ops },
+      }, environment({ OPS_TOKEN: ops }));
+      assert.equal(result.status, 503);
+      assert.deepEqual(await result.json(), { status: 'degraded', auth: 'ok', data_api: 'unavailable' });
+      assert.equal(network.mock.callCount(), 2);
+      assert.deepEqual(logs.events()[0].data_api, { category: scenario.category, http_status: scenario.status });
+      assert.equal(logs.lines.join(' ').includes(TEST_EMAIL), false);
+      assert.equal(logs.lines.join(' ').includes('do-not-follow.example'), false);
+    });
+  }
+});
+
+test('Supabase diagnostic logs classify known transport errors and leave generic failures unspecified', async t => {
+  const scenarios = [
+    { category: 'dns', error: new TypeError(TEST_EMAIL, { cause: Object.assign(new Error(PRIVATE_KEY), { code: 'ENOTFOUND' }) }) },
+    { category: 'tls', error: new TypeError(TEST_EMAIL, { cause: Object.assign(new Error(PRIVATE_KEY), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }) }) },
+    { category: 'timeout', error: new DOMException(PRIVATE_KEY, 'TimeoutError') },
+    { category: 'transport', error: new TypeError(TEST_EMAIL) },
+  ];
+  for (const { category, error } of scenarios) {
+    await t.test(category, async current => {
+      const logs = captureProbeLogs(current);
+      upstream(current, (_call, url) => {
+        if (url.pathname === '/auth/v1/health') throw error;
+        return new Response(null, { status: 200 });
+      });
+      const ops = 'x'.repeat(43);
+      const result = await send('/v1/internal/diagnostics/supabase', {
+        headers: { Authorization: 'Bearer ' + ops },
+      }, environment({ OPS_TOKEN: ops }));
+      assert.equal(result.status, 503);
+      assert.deepEqual(await result.json(), { status: 'degraded', auth: 'unavailable', data_api: 'ok' });
+      assert.deepEqual(logs.events()[0].auth, { category, http_status: null });
+      const log = logs.lines.join(' ');
+      for (const sensitive of [ops, PROJECT, TEST_EMAIL, PRIVATE_KEY]) assert.equal(log.includes(sensitive), false);
+    });
+  }
 });
 
 function testUser(call: Request) {

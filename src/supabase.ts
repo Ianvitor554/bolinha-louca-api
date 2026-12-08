@@ -16,7 +16,19 @@ export type Session = {
 
 type Row = Record<string, unknown>;
 type Filters = Record<string, string | number | boolean>;
-type ProbeStatus = "ok" | "unavailable";
+type ConfigurationReason = "missing_url" | "invalid_url" | "missing_key" | "invalid_key";
+type ProbeCategory = "ok" | "authentication" | "configuration" | "redirect" | "dns" | "tls"
+  | "timeout" | "rate_limited" | "service_unavailable" | "http_error" | "transport";
+type ProbeResult = { category: ProbeCategory; http_status: number | null; reason?: ConfigurationReason };
+
+class SupabaseConfigurationError extends ApiError {
+  readonly reason: ConfigurationReason;
+
+  constructor(reason: ConfigurationReason) {
+    super(503, "service_not_configured");
+    this.reason = reason;
+  }
+}
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const JWT = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
@@ -46,7 +58,7 @@ function validJwt(value: unknown): value is string {
 }
 
 function projectOrigin(value: string | undefined): string {
-  if (!value) throw new ApiError(503, "service_not_configured");
+  if (!value) throw new SupabaseConfigurationError("missing_url");
   try {
     const url = new URL(value);
     if (url.protocol === "https:" && /^[a-z0-9-]+\.supabase\.co$/.test(url.hostname)
@@ -54,9 +66,45 @@ function projectOrigin(value: string | undefined): string {
       return url.origin;
     }
   } catch {
-    throw new ApiError(503, "service_not_configured");
+    throw new SupabaseConfigurationError("invalid_url");
   }
-  throw new ApiError(503, "service_not_configured");
+  throw new SupabaseConfigurationError("invalid_url");
+}
+
+function configurationFailure(error: SupabaseConfigurationError): ProbeResult {
+  return { category: "configuration", http_status: null, reason: error.reason };
+}
+
+function probeHttpCategory(response: Response): ProbeCategory {
+  const { status } = response;
+  if (status === 200) return "ok";
+  if (status === 401 || status === 403) return "authentication";
+  if (status === 429) return "rate_limited";
+  if (status === 525 || status === 526) return "tls";
+  if (status === 530 && response.headers.get("cf-error-type") === "1016") return "dns";
+  if (status >= 300 && status < 400) return "redirect";
+  if ([404, 405, 406, 415].includes(status)) return "configuration";
+  return status >= 500 ? "service_unavailable" : "http_error";
+}
+
+function probeTransportCategory(error: unknown, signal: AbortSignal): ProbeCategory {
+  const outer = asRow(error);
+  const cause = asRow(outer?.cause);
+  const code = typeof cause?.code === "string" ? cause.code : outer?.code;
+  const message = typeof cause?.message === "string" ? cause.message : outer?.message;
+  if (signal.aborted || outer?.name === "TimeoutError" || cause?.name === "TimeoutError"
+      || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") return "timeout";
+  if (typeof code === "string") {
+    if (/^(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL|ENODATA)$/.test(code)) return "dns";
+    if (/^(?:ERR_TLS_|ERR_SSL_|CERT_|DEPTH_ZERO_|UNABLE_TO_VERIFY_|UNABLE_TO_GET_|SELF_SIGNED_)/.test(code)) {
+      return "tls";
+    }
+  }
+  if (typeof message === "string") {
+    if (/\b(?:DNS (?:lookup|resolution) failed|origin DNS error)\b/i.test(message)) return "dns";
+    if (/\b(?:(?:SSL|TLS) handshake failed|certificate verif(?:ication|y) failed)\b/i.test(message)) return "tls";
+  }
+  return "transport";
 }
 
 function verifiedUser(value: unknown): AuthUser {
@@ -204,10 +252,18 @@ export class Supabase {
     if (!response.ok && code !== "user_not_found") throw authError(response.status, code);
   }
 
-  async probeConnection(): Promise<{ auth: ProbeStatus; data_api: ProbeStatus }> {
+  static async probeConnection(env: Env): Promise<{ auth: ProbeResult; data_api: ProbeResult }> {
+    let client: Supabase;
+    try {
+      client = new Supabase(env);
+    } catch (error) {
+      if (!(error instanceof SupabaseConfigurationError)) throw error;
+      const failure = configurationFailure(error);
+      return { auth: failure, data_api: failure };
+    }
     const [auth, data_api] = await Promise.all([
-      this.probe("/auth/v1/health", false, "application/json"),
-      this.probe("/rest/v1/", true, "application/openapi+json"),
+      client.probe("/auth/v1/health", false, "application/json"),
+      client.probe("/rest/v1/", true, "application/openapi+json"),
     ]);
     return { auth, data_api };
   }
@@ -270,21 +326,24 @@ export class Supabase {
     return { response, payload };
   }
 
-  private async probe(path: string, privileged: boolean, accept: string): Promise<ProbeStatus> {
+  private async probe(path: string, privileged: boolean, accept: string): Promise<ProbeResult> {
+    const signal = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
     try {
-      const response = await this.fetchResponse(path, "GET", undefined, undefined, privileged, accept);
+      const headers = this.requestHeaders(undefined, undefined, privileged, accept);
+      const response = await this.fetcher(this.origin + path, { method: "GET", headers, redirect: "manual", signal });
       if (response.body) void response.body.cancel().catch(() => {});
-      return response.status === 200 ? "ok" : "unavailable";
-    } catch {
-      return "unavailable";
+      return { category: probeHttpCategory(response), http_status: response.status || null };
+    } catch (error) {
+      if (error instanceof SupabaseConfigurationError) return configurationFailure(error);
+      return { category: probeTransportCategory(error, signal), http_status: null };
     }
   }
 
-  private async fetchResponse(path: string, method: "GET" | "POST", body?: unknown, token?: string,
-      privileged = false, accept = "application/json"): Promise<Response> {
+  private requestHeaders(body: unknown, token: string | undefined, privileged: boolean, accept: string): Headers {
     const key = privileged ? this.env.SUPABASE_SECRET_KEY : this.env.SUPABASE_PUBLISHABLE_KEY;
     const pattern = privileged ? /^sb_secret_[A-Za-z0-9_-]+$/ : /^sb_publishable_[A-Za-z0-9_-]+$/;
-    if (!key || !pattern.test(key)) throw new ApiError(503, "service_not_configured");
+    if (!key) throw new SupabaseConfigurationError("missing_key");
+    if (!pattern.test(key)) throw new SupabaseConfigurationError("invalid_key");
     const headers = new Headers({
       apikey: key,
       Accept: accept,
@@ -295,7 +354,12 @@ export class Supabase {
       headers.set("Authorization", "Bearer " + token);
     }
     if (body !== undefined) headers.set("Content-Type", "application/json");
+    return headers;
+  }
 
+  private async fetchResponse(path: string, method: "GET" | "POST", body?: unknown, token?: string,
+      privileged = false): Promise<Response> {
+    const headers = this.requestHeaders(body, token, privileged, "application/json");
     try {
       return await this.fetcher(this.origin + path, {
         method, headers,

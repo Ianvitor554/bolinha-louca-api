@@ -77,6 +77,19 @@ Erros retornam códigos estáveis e um `X-Request-Id`. Os logs registram erros o
 
 `GET /v1/internal/diagnostics/supabase` exige `Authorization: Bearer <OPS_TOKEN>` e aceita chamadas de servidor, sem `Origin`. Retorna 200 com `{"status":"ok","auth":"ok","data_api":"ok"}` se o Supabase Auth aceitar a chave publicável em `/auth/v1/health` e a Data API aceitar a chave secreta em `/rest/v1/`. Uma falha em qualquer sonda retorna 503 e indica o componente indisponível. As duas sondas usam GET, descartam os corpos e não leem tabelas de jogadores. A consulta à Data API é autenticada no contexto do servidor e verifica o endpoint de metadados. Um teste de sessão de jogador ou de acesso via RLS é separado. [Diagnóstico com chaves Supabase](https://supabase.com/docs/guides/getting-started/api-keys)
 
+No painel do Worker, procure o evento `supabase_probes` em Observability → Logs e use o cabeçalho `X-Request-Id` para localizar a chamada. O evento registra a categoria e o HTTP de cada sonda. Um código `null` indica que a sonda ficou sem resposta HTTP. O log preserva apenas metadados de diagnóstico com categorias de valor fixo.
+
+| Categoria | Como interpretar |
+| --- | --- |
+| `configuration` | Consulte `reason` se uma URL ou chave estiver ausente ou com formato inválido. HTTP 404, 405, 406 ou 415 indica que a rota ou a negociação da resposta foi recusada. |
+| `authentication` | HTTP 401 ou 403. Compare a URL e as duas chaves modernas com o mesmo projeto no painel Supabase. |
+| `dns`, `tls` | A falha de resolução, certificado ou negociação foi identificada pelo runtime ou por um código conhecido do provedor. |
+| `timeout`, `transport` | A requisição excedeu o prazo ou o runtime não expôs a causa de rede. |
+| `redirect` | O destino respondeu com redirecionamento. Use a origem HTTPS do projeto Supabase diretamente. |
+| `rate_limited`, `service_unavailable`, `http_error` | Confira o código HTTP e a disponibilidade do projeto no Supabase. |
+
+Confirme a referência e a região na ficha do projeto no Supabase. Um teste HTTPS sem chave pode retornar 401 mesmo com DNS e TLS funcionando. Esse teste verifica o acesso ao endereço, e o diagnóstico autenticado verifica se cada chave foi aceita. [Consulta oficial de projeto](https://supabase.com/docs/reference/api/v1-get-project) · [Regiões do Supabase](https://supabase.com/docs/guides/platform/regions)
+
 ### Recompensas e requisitos verificados
 
 `POST /v1/internal/rewards/crystals` recebe eventos emitidos por um serviço confiável. O emissor deve validar o fato original, como a assinatura AdMob SSV, o ticket, o destino e o intervalo do anúncio no backend de recompensas existente. Para um prêmio de gameplay, o emissor precisa de evidência própria.

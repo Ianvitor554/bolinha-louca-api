@@ -204,7 +204,7 @@ async function verifyPurchase(request: Request, env: Env, db: Supabase, actor: A
   return json({ state, revision: balance.revision, total: balance.total })
 }
 
-async function internalRoute(name: string, request: Request, env: Env): Promise<Response> {
+async function internalRoute(name: string, request: Request, env: Env, requestId: string): Promise<Response> {
   if (name === "award_crystals") {
     const denied = "invalid_reward_signature"
     const timestamp = checkTimestamp(request.headers.get("x-reward-timestamp"), denied)
@@ -221,8 +221,13 @@ async function internalRoute(name: string, request: Request, env: Env): Promise<
   }
   await requireOperator(request, env.OPS_TOKEN)
   if (name === "supabase_diagnostics") {
-    const { auth, data_api } = await new Supabase(env).probeConnection()
+    const probes = await Supabase.probeConnection(env)
+    const auth = probes.auth.category === "ok" ? "ok" : "unavailable"
+    const data_api = probes.data_api.category === "ok" ? "ok" : "unavailable"
     const available = auth === "ok" && data_api === "ok"
+    const event = JSON.stringify({ event: "supabase_probes", requestId, ...probes })
+    if (available) console.info(event)
+    else console.warn(event)
     return json({ status: available ? "ok" : "degraded", auth, data_api }, available ? 200 : 503)
   }
   const input = await jsonBody(request, ["start_time_ms", "page_token"])
@@ -283,7 +288,7 @@ export default {
             response = await publicAuth(label, request, new Supabase(env))
           } else if (route.scope === "internal") {
             if (origin) throw new ApiError(403, "origin_not_allowed")
-            response = await internalRoute(label, request, env)
+            response = await internalRoute(label, request, env, requestId)
           } else {
             const token = jwt(request)
             const db = new Supabase(env)
