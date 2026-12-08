@@ -16,6 +16,7 @@ export type Session = {
 
 type Row = Record<string, unknown>;
 type Filters = Record<string, string | number | boolean>;
+type ProbeStatus = "ok" | "unavailable";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const JWT = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
@@ -203,6 +204,14 @@ export class Supabase {
     if (!response.ok && code !== "user_not_found") throw authError(response.status, code);
   }
 
+  async probeConnection(): Promise<{ auth: ProbeStatus; data_api: ProbeStatus }> {
+    const [auth, data_api] = await Promise.all([
+      this.probe("/auth/v1/health", false, "application/json"),
+      this.probe("/rest/v1/", true, "application/openapi+json"),
+    ]);
+    return { auth, data_api };
+  }
+
   async readOne<T = Row>(table: string, columns: string, filters: Filters, token?: string): Promise<T | null> {
     const rows = await this.readRows<T>(table, columns, filters, token, 2);
     if (rows.length > 1) throw new ApiError(502, "invalid_database_response");
@@ -256,12 +265,29 @@ export class Supabase {
 
   private async request(path: string, method: "GET" | "POST", body?: unknown, token?: string, privileged = false):
       Promise<{ response: Response; payload: unknown }> {
+    const response = await this.fetchResponse(path, method, body, token, privileged);
+    const payload = response.ok ? await readJson(response) : await readJson(response).catch(() => null);
+    return { response, payload };
+  }
+
+  private async probe(path: string, privileged: boolean, accept: string): Promise<ProbeStatus> {
+    try {
+      const response = await this.fetchResponse(path, "GET", undefined, undefined, privileged, accept);
+      if (response.body) void response.body.cancel().catch(() => {});
+      return response.status === 200 ? "ok" : "unavailable";
+    } catch {
+      return "unavailable";
+    }
+  }
+
+  private async fetchResponse(path: string, method: "GET" | "POST", body?: unknown, token?: string,
+      privileged = false, accept = "application/json"): Promise<Response> {
     const key = privileged ? this.env.SUPABASE_SECRET_KEY : this.env.SUPABASE_PUBLISHABLE_KEY;
     const pattern = privileged ? /^sb_secret_[A-Za-z0-9_-]+$/ : /^sb_publishable_[A-Za-z0-9_-]+$/;
     if (!key || !pattern.test(key)) throw new ApiError(503, "service_not_configured");
     const headers = new Headers({
       apikey: key,
-      Accept: "application/json",
+      Accept: accept,
       "Cache-Control": "no-store",
     });
     if (token !== undefined) {
@@ -270,9 +296,8 @@ export class Supabase {
     }
     if (body !== undefined) headers.set("Content-Type", "application/json");
 
-    let response: Response;
     try {
-      response = await this.fetcher(this.origin + path, {
+      return await this.fetcher(this.origin + path, {
         method, headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         redirect: "error",
@@ -281,7 +306,5 @@ export class Supabase {
     } catch {
       throw new ApiError(502, "upstream_unavailable");
     }
-    const payload = response.ok ? await readJson(response) : await readJson(response).catch(() => null);
-    return { response, payload };
   }
 }

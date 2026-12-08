@@ -28,8 +28,8 @@ Para testar a saúde em localhost, execute `npm run dev`. Em outro terminal, con
 
 1. Confira o projeto e a região no Dashboard do Supabase. Abra a migração num banco de homologação. Se as tabelas já existirem, compare a estrutura e as funções implantadas com o arquivo antes de alterar o banco. A migração inicial é transacional.
 2. Em Authentication, habilite cadastro por e-mail e a confirmação de e-mail, configure o envio real de mensagens e defina as URLs permitidas para confirmação e recuperação. Aplique os limites do Auth conforme a sua operação.
-3. Preencha `SUPABASE_URL` em `wrangler.jsonc` com a origem HTTPS do projeto `*.supabase.co`. O Worker valida a origem e rejeita redirecionamentos. A região é a do próprio projeto Supabase.
-4. Deixe `ALLOWED_ORIGINS` vazio para uso exclusivamente nativo. Para um cliente web, informe as origens HTTPS exatas, separadas por vírgula. Godot nativo pode chamar a API sem cabeçalho `Origin`. CORS é uma restrição de navegador. O JWT e os controles do servidor continuam obrigatórios. [Cloudflare Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) · [Chaves da API Supabase](https://supabase.com/docs/guides/getting-started/api-keys)
+3. Configure `SUPABASE_URL` como variável de texto no painel do Worker, com a origem HTTPS do projeto `*.supabase.co`. O Worker valida a origem e rejeita redirecionamentos. A região é a do próprio projeto Supabase.
+4. No painel, deixe `ALLOWED_ORIGINS` vazio para uso exclusivamente nativo. Para um cliente web, informe as origens HTTPS exatas, separadas por vírgula. `keep_vars: true` preserva as variáveis gerenciadas no painel e o arquivo versionado não declara valores concorrentes. Para testes locais, configure as variáveis em `.dev.vars`. Godot nativo pode chamar a API sem cabeçalho `Origin`. CORS é uma restrição de navegador. O JWT e os controles do servidor continuam obrigatórios. [Configuração do Wrangler](https://developers.cloudflare.com/workers/wrangler/configuration/) · [Chaves da API Supabase](https://supabase.com/docs/guides/getting-started/api-keys)
 5. Configure os valores abaixo como Secrets do Worker. Use o Dashboard ou `npx wrangler secret put NOME_DO_SECRET` no ambiente correto. Configure os segredos antes de disponibilizar rotas de produção. O Wrangler pode criar uma versão de configuração ao alterar um Secret em um Worker já existente.
 
 | Binding | Uso |
@@ -39,7 +39,7 @@ Para testar a saúde em localhost, execute `npm run dev`. Em outro terminal, con
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` | JSON da conta de serviço com acesso apenas ao app e às operações Google Play necessárias. Configure para habilitar compras e conciliação. |
 | `REWARD_SIGNING_SECRET` | Chave HMAC independente, de 32 a 64 bytes aleatórios codificados em base64url, compartilhada com o emissor confiável de recompensas. |
 | `SKIN_ELIGIBILITY_SECRET` | Outra chave HMAC independente para skins com requisitos avaliados. |
-| `OPS_TOKEN` | Token aleatório opaco em base64url, de 43 a 86 caracteres, exclusivo para a conciliação de estornos. |
+| `OPS_TOKEN` | Token aleatório opaco em base64url, de 43 a 86 caracteres, para operações internas de diagnóstico e conciliação de estornos. |
 
 Para desenvolvimento, o Wrangler aceita valores de um `.dev.vars` local. O Git ignora esse arquivo, artefatos de build e chaves. As credenciais administrativas ficam só no servidor. O APK recebe somente as credenciais de sessão do próprio jogador.
 
@@ -72,6 +72,10 @@ As rotas do jogador exigem `Authorization: Bearer <access_token>`. O Worker vali
 | `POST /v1/billing/verify` | `{installation_id,product,token}`. Verifica o pedido diretamente no Google Play. Retorna `{state,revision,total}`. |
 
 Erros retornam códigos estáveis e um `X-Request-Id`. Os logs registram erros operacionais com identificador, rota fixa, código HTTP e duração. Cabeçalhos, IPs, e-mail, URL original, conteúdos de save e mensagens brutas dos provedores ficam fora dos logs da aplicação. O limite de save é de 256 KiB em UTF-8. Os limites do Cloudflare atuam por localidade. A unicidade financeira depende das restrições e transações do PostgreSQL.
+
+### Diagnóstico protegido do Supabase
+
+`GET /v1/internal/diagnostics/supabase` exige `Authorization: Bearer <OPS_TOKEN>` e aceita chamadas de servidor, sem `Origin`. Retorna 200 com `{"status":"ok","auth":"ok","data_api":"ok"}` se o Supabase Auth aceitar a chave publicável em `/auth/v1/health` e a Data API aceitar a chave secreta em `/rest/v1/`. Uma falha em qualquer sonda retorna 503 e indica o componente indisponível. As duas sondas usam GET, descartam os corpos e não leem tabelas de jogadores. A consulta à Data API é autenticada no contexto do servidor e verifica o endpoint de metadados. Um teste de sessão de jogador ou de acesso via RLS é separado. [Diagnóstico com chaves Supabase](https://supabase.com/docs/guides/getting-started/api-keys)
 
 ### Recompensas e requisitos verificados
 

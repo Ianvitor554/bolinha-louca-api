@@ -75,6 +75,63 @@ test('remote plaintext transport and unauthenticated reconciliation are rejected
   assert.equal(network.mock.callCount(), 0);
 });
 
+test('Supabase diagnostics reject unauthorized and browser callers without contacting Supabase', async t => {
+  const network = upstream(t, () => assert.fail('diagnostics must authorize before probing'));
+  const ops = 'x'.repeat(43);
+  const env = environment({ OPS_TOKEN: ops });
+  const route = '/v1/internal/diagnostics/supabase';
+  assert.equal((await send(route, {}, env)).status, 403);
+  assert.equal((await send(route, { headers: credentials() }, env)).status, 403);
+  assert.equal((await send(route, {
+    headers: { Authorization: 'Bearer ' + ops, Origin: ORIGIN },
+  }, env)).status, 403);
+  assert.equal(network.mock.callCount(), 0);
+});
+
+test('protected diagnostics only make two read-only requests and discard upstream bodies', async t => {
+  const calls = new Set<string>();
+  upstream(t, (call, url) => {
+    calls.add(url.pathname);
+    assert.equal(url.search, '');
+    assert.equal(call.method, 'GET');
+    assert.equal(call.headers.get('authorization'), null);
+    if (url.pathname === '/auth/v1/health') {
+      assert.equal(call.headers.get('apikey'), PUBLIC_KEY);
+      assert.equal(call.headers.get('accept'), 'application/json');
+    } else {
+      assert.equal(url.pathname, '/rest/v1/');
+      assert.equal(call.headers.get('apikey'), PRIVATE_KEY);
+      assert.equal(call.headers.get('accept'), 'application/openapi+json');
+    }
+    return new Response('private fixture and intentionally non-JSON body: ' + PRIVATE_KEY);
+  });
+  const ops = 'x'.repeat(43);
+  const result = await send('/v1/internal/diagnostics/supabase', {
+    headers: { Authorization: 'Bearer ' + ops },
+  }, environment({ OPS_TOKEN: ops }));
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await result.json(), { status: 'ok', auth: 'ok', data_api: 'ok' });
+  assert.deepEqual(calls, new Set(['/auth/v1/health', '/rest/v1/']));
+});
+
+test('Supabase diagnostics reduce failures to fixed statuses without disclosing details', async t => {
+  const network = upstream(t, (_call, url) => {
+    const status = url.pathname === '/auth/v1/health' ? 200 : 401;
+    return new Response(PRIVATE_KEY, { status });
+  });
+  const ops = 'x'.repeat(43);
+  const headers = { Authorization: 'Bearer ' + ops };
+  const route = '/v1/internal/diagnostics/supabase';
+  const rejected = await send(route, { headers }, environment({ OPS_TOKEN: ops }));
+  assert.equal(rejected.status, 503);
+  assert.deepEqual(await rejected.json(), { status: 'degraded', auth: 'ok', data_api: 'unavailable' });
+  const unconfigured = await send(route, { headers }, environment({ OPS_TOKEN: ops, SUPABASE_SECRET_KEY: undefined }));
+  assert.equal(unconfigured.status, 503);
+  assert.deepEqual(await unconfigured.json(), { status: 'degraded', auth: 'ok', data_api: 'unavailable' });
+  assert.equal(network.mock.callCount(), 3);
+});
+
 function testUser(call: Request) {
   assert.equal(call.method, 'GET');
   assert.equal(call.headers.get('Authorization'), 'Bearer ' + JWT);

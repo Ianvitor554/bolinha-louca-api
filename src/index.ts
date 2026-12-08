@@ -33,6 +33,7 @@ const routes = new Map<string, Route>([
   ["POST /v1/billing/installation", { label: "link_installation", scope: "player" }],
   ["POST /v1/billing/verify", { label: "verify_purchase", scope: "player" }],
   ["POST /v1/internal/rewards/crystals", { label: "award_crystals", scope: "internal" }],
+  ["GET /v1/internal/diagnostics/supabase", { label: "supabase_diagnostics", scope: "internal" }],
   ["POST /v1/internal/billing/refunds", { label: "refunds", scope: "internal" }],
 ])
 
@@ -219,6 +220,11 @@ async function internalRoute(name: string, request: Request, env: Env): Promise<
     throw new ApiError(502, "invalid_database_response")
   }
   await requireOperator(request, env.OPS_TOKEN)
+  if (name === "supabase_diagnostics") {
+    const { auth, data_api } = await new Supabase(env).probeConnection()
+    const available = auth === "ok" && data_api === "ok"
+    return json({ status: available ? "ok" : "degraded", auth, data_api }, available ? 200 : 503)
+  }
   const input = await jsonBody(request, ["start_time_ms", "page_token"])
   const startTime = input.start_time_ms === undefined ? undefined : integer(input.start_time_ms)
   const cursor = input.page_token === undefined ? undefined
