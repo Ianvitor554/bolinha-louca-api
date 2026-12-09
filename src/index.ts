@@ -3,7 +3,7 @@ import {
   type BillingStore,
 } from "./billing.ts"
 import {
-  allowOrigin, checkLimit, checkTimestamp, clientAddress, jwt, requireOperator, sha256, verifyHmac,
+  allowOrigin, checkLimit, checkTimestamp, clientAddress, jwt, OperatorAuthError, requireOperator, sha256, verifyHmac,
 } from "./security.ts"
 import { Supabase, type AuthUser } from "./supabase.ts"
 import { ApiError, type Env } from "./types.ts"
@@ -263,6 +263,7 @@ export default {
     let origin: string | null = null
     let label = "unmatched"
     let response: Response
+    let operatorFailure: OperatorAuthError["reason"] | undefined
     try {
       origin = allowOrigin(request, env.ALLOWED_ORIGINS)
       const url = new URL(request.url)
@@ -301,6 +302,7 @@ export default {
     } catch (error) {
       const expected = error instanceof ApiError
       response = json({ error: expected ? error.code : "internal_error" }, expected ? error.status : 500)
+      if (error instanceof OperatorAuthError) operatorFailure = error.reason
     }
 
     const headers = new Headers(response.headers)
@@ -313,7 +315,11 @@ export default {
       headers.set("Access-Control-Expose-Headers", "X-Request-Id")
     }
     if (response.status === 429) headers.set("Retry-After", "60")
-    if (response.status >= 500) {
+    if (operatorFailure) {
+      console.warn(JSON.stringify({
+        event: "operator_auth_failed", requestId, route: label, status: response.status, reason: operatorFailure,
+      }))
+    } else if (response.status >= 500) {
       console.warn(JSON.stringify({ requestId, route: label, status: response.status, ms: Date.now() - started }))
     }
     return new Response(response.body, { status: response.status, headers })

@@ -70,6 +70,7 @@ function captureProbeLogs(t: TestContext) {
   return {
     lines,
     events: () => lines.filter(line => line.includes('"event":"supabase_probes"')).map(line => JSON.parse(line)),
+    operatorFailures: () => lines.filter(line => line.includes('"event":"operator_auth_failed"')).map(line => JSON.parse(line)),
   };
 }
 
@@ -100,6 +101,102 @@ test('Supabase diagnostics reject unauthorized and browser callers without conta
   }, env)).status, 403);
   assert.equal(network.mock.callCount(), 0);
   assert.deepEqual(logs.events(), []);
+});
+
+test('operator accepts RFC Bearer spacing and case while preserving exact opaque token bytes', async t => {
+  const logs = captureProbeLogs(t);
+  const network = upstream(t, () => new Response(null, { status: 200 }));
+  const route = '/v1/internal/diagnostics/supabase';
+  const minimum = 'aB_-'.repeat(11).slice(0, 43);
+  const maximum = 'Z4-_'.repeat(22).slice(0, 86);
+  const cases = [
+    { token: minimum, authorization: 'Bearer ' + minimum },
+    { token: minimum, authorization: 'bEaReR   ' + minimum },
+    { token: maximum, authorization: 'BEARER ' + maximum },
+  ];
+  for (const { token, authorization } of cases) {
+    const response = await send(route, { headers: { Authorization: authorization } }, environment({ OPS_TOKEN: token }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: 'ok', auth: 'ok', data_api: 'ok' });
+  }
+  assert.equal(network.mock.callCount(), 2 * cases.length);
+  assert.deepEqual(logs.operatorFailures(), []);
+});
+
+test('invalid operator presentations stay unauthorized and only log a fixed internal reason', async t => {
+  const logs = captureProbeLogs(t);
+  const network = upstream(t, () => assert.fail('rejected operator token must not run either upstream probe'));
+  const route = '/v1/internal/diagnostics/supabase';
+  const ops = 'aB_-'.repeat(11).slice(0, 43);
+  const cases = [
+    [undefined, 'authorization_missing'],
+    ['Basic ' + ops, 'authorization_malformed'],
+    ['Bearer\t' + ops, 'authorization_malformed'],
+    ['Bearer\u00a0' + ops, 'authorization_malformed'],
+    ['Bearer Bearer ' + ops, 'authorization_malformed'],
+    ['Bearer "' + ops + '"', 'authorization_malformed'],
+    ['Bearer ' + ops.slice(1), 'authorization_malformed'],
+    ['Bearer ' + ops.repeat(3), 'authorization_malformed'],
+    ['Bearer ' + ops + '=', 'authorization_malformed'],
+    ['Bearer ' + ops + '+', 'authorization_malformed'],
+    ['Bearer ' + ops + ', Bearer ' + ops, 'authorization_malformed'],
+    ['Bearer ' + ops.toUpperCase(), 'token_mismatch'],
+    ['Bearer ' + ops.slice(0, -1) + 'q', 'token_mismatch'],
+  ] as const;
+  const expectedLogs = [];
+  for (const [authorization, reason] of cases) {
+    const headers = authorization === undefined ? {} : { Authorization: authorization };
+    const response = await send(route, { headers }, environment({ OPS_TOKEN: ops }));
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: 'not_authorized' });
+    expectedLogs.push({
+      event: 'operator_auth_failed',
+      requestId: response.headers.get('x-request-id'),
+      route: 'supabase_diagnostics',
+      status: 403,
+      reason,
+    });
+  }
+  assert.equal(network.mock.callCount(), 0);
+  assert.deepEqual(logs.events(), []);
+  assert.deepEqual(logs.operatorFailures(), expectedLogs);
+  const logged = logs.lines.join(' ');
+  for (const sensitive of [ops, ops.toUpperCase(), createHash('sha256').update(ops).digest('hex')]) {
+    assert.equal(logged.includes(sensitive), false);
+  }
+});
+
+test('missing or malformed operator bindings return 503 and do not query Supabase', async t => {
+  const logs = captureProbeLogs(t);
+  const network = upstream(t, () => assert.fail('invalid operator binding must not contact Supabase'));
+  const route = '/v1/internal/diagnostics/supabase';
+  const ops = 'aB_-'.repeat(11).slice(0, 43);
+  const cases = [
+    [undefined, 'binding_missing'],
+    ['', 'binding_missing'],
+    [' ' + ops, 'binding_invalid'],
+    [ops + '\n', 'binding_invalid'],
+    [ops + '=', 'binding_invalid'],
+    [ops.slice(1), 'binding_invalid'],
+  ] as const;
+  const expectedLogs = [];
+  for (const [binding, reason] of cases) {
+    const response = await send(route, { headers: { Authorization: 'Bearer ' + ops } },
+      environment({ OPS_TOKEN: binding }));
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'operations_unavailable' });
+    expectedLogs.push({
+      event: 'operator_auth_failed',
+      requestId: response.headers.get('x-request-id'),
+      route: 'supabase_diagnostics',
+      status: 503,
+      reason,
+    });
+  }
+  assert.equal(network.mock.callCount(), 0);
+  assert.deepEqual(logs.events(), []);
+  assert.deepEqual(logs.operatorFailures(), expectedLogs);
+  assert.equal(logs.lines.join(' ').includes(ops), false);
 });
 
 test('protected diagnostics only make two read-only requests and discard upstream bodies', async t => {

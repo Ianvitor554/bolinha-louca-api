@@ -77,6 +77,20 @@ Erros retornam códigos estáveis e um `X-Request-Id`. Os logs registram erros o
 
 `GET /v1/internal/diagnostics/supabase` exige `Authorization: Bearer <OPS_TOKEN>` e aceita chamadas de servidor, sem `Origin`. Retorna 200 com `{"status":"ok","auth":"ok","data_api":"ok"}` se o Supabase Auth aceitar a chave publicável em `/auth/v1/health` e a Data API aceitar a chave secreta em `/rest/v1/`. Uma falha em qualquer sonda retorna 503 e indica o componente indisponível. As duas sondas usam GET, descartam os corpos e não leem tabelas de jogadores. A consulta à Data API é autenticada no contexto do servidor e verifica o endpoint de metadados. Um teste de sessão de jogador ou de acesso via RLS é separado. [Diagnóstico com chaves Supabase](https://supabase.com/docs/guides/getting-started/api-keys)
 
+No PowerShell 7.2 ou mais recente, execute `pwsh -NoProfile -File ./scripts/Test-SupabaseDiagnostics.ps1` na raiz do repositório. Informe apenas o valor do Secret no prompt oculto, sem colar o prefixo `Bearer`. O script verifica o formato localmente, consulta por HTTPS e retorna apenas o status e o identificador da requisição. O Secret precisa ter de 43 a 86 caracteres do alfabeto base64url, sem espaços, aspas ou `=`. O valor é comparado com distinção entre maiúsculas e minúsculas, e os espaços permitidos pelo formato HTTP separam apenas o esquema `Bearer` da credencial. [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750#section-2.1)
+
+Após publicar a revisão, filtre os logs por `operator_auth_failed` e pelo `X-Request-Id` para interpretar uma falha de autenticação:
+
+| Resposta | Motivo interno | Correção |
+| --- | --- | --- |
+| `403 not_authorized` | `authorization_missing` | Confirme que o cliente enviou o cabeçalho `Authorization`. |
+| `403 not_authorized` | `authorization_malformed` | Use o script ou o formato `Bearer <token>` e remova caracteres extras. |
+| `403 not_authorized` | `token_mismatch` | Use o valor exato do Secret da versão ativa do Worker. |
+| `503 operations_unavailable` | `binding_missing` ou `binding_invalid` | Confira o nome e o formato de `OPS_TOKEN` na versão ativa. |
+| `503 degraded` | Evento `supabase_probes` | O operador foi autenticado. Confira qual sonda Supabase falhou. |
+
+Publique o código a partir da raiz com `npx wrangler deploy --keep-vars` após autenticar o Wrangler e confirmar o momento da implantação. O Cloudflare disponibiliza os nomes dos Secrets, sem mostrar os valores. Se o valor antigo foi perdido e uma troca foi aprovada, `npx wrangler versions secret put OPS_TOKEN --name bolinha-louca-api` prepara uma versão inativa. Use o novo valor após promover a versão e tenha em conta que a mesma credencial protege a conciliação de estornos. [Secrets do Workers](https://developers.cloudflare.com/workers/configuration/secrets/)
+
 No painel do Worker, procure o evento `supabase_probes` em Observability → Logs e use o cabeçalho `X-Request-Id` para localizar a chamada. O evento registra a categoria e o HTTP de cada sonda. Um código `null` indica que a sonda ficou sem resposta HTTP. O log preserva apenas metadados de diagnóstico com categorias de valor fixo.
 
 | Categoria | Como interpretar |

@@ -4,6 +4,19 @@ const encoder = new TextEncoder()
 const signaturePattern = /^[a-f0-9]{64}$/
 const secretPattern = /^[A-Za-z0-9_-]{43,86}$/
 
+type OperatorFailure = "binding_missing" | "binding_invalid"
+  | "authorization_missing" | "authorization_malformed" | "token_mismatch"
+
+export class OperatorAuthError extends ApiError {
+  readonly reason: OperatorFailure
+
+  constructor(reason: OperatorFailure) {
+    const configurationError = reason === "binding_missing" || reason === "binding_invalid"
+    super(configurationError ? 503 : 403, configurationError ? "operations_unavailable" : "not_authorized")
+    this.reason = reason
+  }
+}
+
 export function jwt(request: Request): string {
   const authorization = request.headers.get("authorization") ?? ""
   const token = authorization.length <= 8199
@@ -75,13 +88,16 @@ export async function verifyHmac(secret: string | undefined, message: string,
 }
 
 export async function requireOperator(request: Request, token: string | undefined): Promise<void> {
-  if (!token || !secretPattern.test(token)) throw new ApiError(503, "operations_unavailable")
-  const provided = /^Bearer ([A-Za-z0-9_-]{43,86})$/i.exec(request.headers.get("authorization") ?? "")?.[1]
-  if (!provided) throw new ApiError(403, "not_authorized")
+  if (!token) throw new OperatorAuthError("binding_missing")
+  if (!secretPattern.test(token)) throw new OperatorAuthError("binding_invalid")
+  const authorization = request.headers.get("authorization")
+  if (!authorization) throw new OperatorAuthError("authorization_missing")
+  const provided = /^Bearer +([A-Za-z0-9_-]{43,86})$/i.exec(authorization)?.[1]
+  if (!provided) throw new OperatorAuthError("authorization_malformed")
   const [expected, actual] = await Promise.all([sha256(token), sha256(provided)])
   let differences = 0
   for (let index = 0; index < expected.length; index += 1) {
     differences |= expected.charCodeAt(index) ^ actual.charCodeAt(index)
   }
-  if (differences !== 0) throw new ApiError(403, "not_authorized")
+  if (differences !== 0) throw new OperatorAuthError("token_mismatch")
 }
